@@ -24,14 +24,14 @@ WRONG_KEY_RESPONSE = {
 }
 # -------------------------------
 
-LIKES_PER_TOKEN_PER_DAY = 30          # ← প্রতি guest id দিনে ৩০ বার লাইক
-TOKEN_FILE = "token_bd.json"          # সব guest id এখান থেকে লোড হবে
+LIKES_PER_TOKEN_PER_DAY = 30
+TOKEN_FILE = "token_bd.json"
+
+# ✅ নতুন: প্রোফাইল চেকের জন্য প্রথম কতটি টোকেন ব্যবহার হবে
+PROFILE_CHECK_TOKEN_LIMIT = 100
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
-# -------------------------------
-# STATE (Vercel is stateless → /tmp ব্যবহার)
-# -------------------------------
 STATE_FILE = "/tmp/token_usage_state.json"
 state_lock = threading.Lock()
 
@@ -66,7 +66,6 @@ def save_state(state):
 
 
 def load_token_file(file_name):
-    """টোকেন ফাইল লোড করে। ফরম্যাট: [{"token": "..."}, ...] অথবা ["token1", ...]"""
     try:
         with open(file_name, "r") as f:
             tokens = json.load(f)
@@ -93,6 +92,12 @@ def load_all_tokens():
     tokens = load_token_file(TOKEN_FILE)
     print(f"Loaded {len(tokens)} tokens from {TOKEN_FILE}")
     return tokens
+
+
+# ✅ নতুন: প্রোফাইল চেকের জন্য প্রথম 100টি টোকেন
+def get_profile_check_tokens(all_tokens):
+    """প্রথম PROFILE_CHECK_TOKEN_LIMIT টি টোকেন রিটার্ন করে (প্রোফাইল ভিউয়ের জন্য)।"""
+    return all_tokens[:PROFILE_CHECK_TOKEN_LIMIT]
 
 
 def encrypt_message(plaintext):
@@ -178,6 +183,29 @@ def make_profile_check_request(encrypted_profile_payload, server_name, token_dic
         return None
 
 
+# ✅ নতুন: প্রথম 100টি টোকেন দিয়ে প্রোফাইল চেক, fail হলে পরেরটি try
+def profile_check_with_first_100_tokens(encrypted_profile_payload, server_name, all_tokens):
+    """
+    প্রথম PROFILE_CHECK_TOKEN_LIMIT টি টোকেন দিয়ে প্রোফাইল চেক করার চেষ্টা করে।
+    যেটি প্রথম সফল হবে, সেটির তথ্য রিটার্ন করে।
+    সব fail করলে None রিটার্ন করে।
+    """
+    profile_tokens = get_profile_check_tokens(all_tokens)
+    if not profile_tokens:
+        return None
+
+    for idx, token_dict in enumerate(profile_tokens):
+        info = make_profile_check_request(encrypted_profile_payload, server_name, token_dict)
+        if info and hasattr(info, 'AccountInfo'):
+            print(f"✅ Profile check success with token #{idx + 1} (first {PROFILE_CHECK_TOKEN_LIMIT})")
+            return info
+        else:
+            print(f"❌ Profile check failed with token #{idx + 1} (first {PROFILE_CHECK_TOKEN_LIMIT})")
+
+    print(f"⚠️ All {len(profile_tokens)} profile-check tokens failed.")
+    return None
+
+
 def decode_protobuf_profile_info(binary_data):
     try:
         items = like_count_pb2.Info()
@@ -198,11 +226,6 @@ def get_like_api_url(server_name):
 
 
 def select_tokens_for_likes(all_tokens, state):
-    """
-    token_bd.json এর সব guest ID ব্যবহার করে।
-    প্রতিটি টোকেন দিনে LIKES_PER_TOKEN_PER_DAY (30) বার লাইক দিতে পারবে।
-    যেগুলোর লিমিট শেষ, সেগুলো বাদ যাবে।
-    """
     usage = state["usage"]
     selected = []
     for token_dict in all_tokens:
@@ -211,15 +234,6 @@ def select_tokens_for_likes(all_tokens, state):
         if used < LIKES_PER_TOKEN_PER_DAY:
             selected.append((token_dict, used))
     return selected
-
-
-def get_next_profile_token(all_tokens, state):
-    usage = state["usage"]
-    for token_dict in all_tokens:
-        tok = token_dict["token"]
-        if usage.get(tok, 0) < LIKES_PER_TOKEN_PER_DAY:
-            return token_dict
-    return all_tokens[0] if all_tokens else None
 
 
 app = Flask(__name__)
@@ -246,6 +260,7 @@ def home():
         "config": {
             "token_file": TOKEN_FILE,
             "total_tokens_loaded": len(all_tokens),
+            "profile_check_token_limit": PROFILE_CHECK_TOKEN_LIMIT,
             "likes_per_token_per_day": LIKES_PER_TOKEN_PER_DAY,
             "daily_capacity": total_cap
         },
@@ -278,19 +293,13 @@ def handle_requests():
             "credits": "@HAFSAN_KUN"
         }), 500
 
-    with state_lock:
-        state = load_state()
-
-    profile_token = get_next_profile_token(all_tokens, state)
-    if not profile_token:
-        return jsonify({"error": "No token for profile check."}), 500
-
     enc_uid = enc_profile_check_payload(uid_param)
-    before_info = make_profile_check_request(enc_uid, server_name_param, profile_token)
+
+    # ✅ প্রথম 100টি টোকেন দিয়ে প্রোফাইল চেক
+    before_info = profile_check_with_first_100_tokens(enc_uid, server_name_param, all_tokens)
     before_likes = int(before_info.AccountInfo.Likes) if (before_info and hasattr(before_info, 'AccountInfo')) else 0
     print(f"UID {uid_param}: before = {before_likes}")
 
-    # token_bd.json এর সব guest ID ব্যবহার করবে (যাদের 30/দিন লিমিট বাকি)
     with state_lock:
         state = load_state()
         selected = select_tokens_for_likes(all_tokens, state)
@@ -336,7 +345,8 @@ def handle_requests():
                 success_count += 1
         save_state(state)
 
-    after_info = make_profile_check_request(enc_uid, server_name_param, profile_token)
+    # ✅ লাইকের পর আবার প্রথম 100টি টোকেন দিয়ে প্রোফাইল চেক
+    after_info = profile_check_with_first_100_tokens(enc_uid, server_name_param, all_tokens)
     after_likes = int(after_info.AccountInfo.Likes) if (after_info and hasattr(after_info, 'AccountInfo')) else before_likes
     nickname = "N/A"
     actual_uid = int(uid_param)
@@ -364,6 +374,7 @@ def handle_requests():
         "status": status,
         "TokensUsedThisRequest": len(selected),
         "SuccessfulSends": success_count,
+        "ProfileCheckTokenLimit": PROFILE_CHECK_TOKEN_LIMIT,
         "DailyUsage": {
             "used": total_used,
             "capacity": total_cap,
@@ -389,10 +400,12 @@ def token_info():
     remaining = max(0, cap - used)
 
     per_token_status = []
-    for t in all_tokens:
+    for idx, t in enumerate(all_tokens):
         tok = t["token"]
         u = usage.get(tok, 0)
         per_token_status.append({
+            "index": idx + 1,
+            "is_profile_check_token": idx < PROFILE_CHECK_TOKEN_LIMIT,
             "token_preview": tok[:8] + "..." if len(tok) > 8 else tok,
             "used": u,
             "remaining": max(0, LIKES_PER_TOKEN_PER_DAY - u),
@@ -413,7 +426,8 @@ def token_info():
             "remaining_today": remaining
         },
         "config": {
-            "LIKES_PER_TOKEN_PER_DAY": LIKES_PER_TOKEN_PER_DAY
+            "LIKES_PER_TOKEN_PER_DAY": LIKES_PER_TOKEN_PER_DAY,
+            "PROFILE_CHECK_TOKEN_LIMIT": PROFILE_CHECK_TOKEN_LIMIT
         },
         "tokens": per_token_status,
         "credits": "@HAFSAN_KUN"
