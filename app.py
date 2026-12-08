@@ -17,7 +17,7 @@ from datetime import datetime, timezone
 # -------------------------------
 # API KEY CONFIGURATION
 # -------------------------------
-API_KEY = "hkysxbhyws"
+API_KEY = "hxmhxyhup"
 WRONG_KEY_RESPONSE = {
     "error": "Unauthorized",
     "credits": "@HAFSAN_KUN"
